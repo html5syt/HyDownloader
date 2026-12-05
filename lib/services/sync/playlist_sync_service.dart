@@ -1,6 +1,8 @@
 import 'dart:async';
-import '../storage/file_access.dart';
 import 'package:path/path.dart' as p;
+import '../../config/app_constants.dart';
+import '../storage/file_access.dart';
+import '../storage/file_name_utils.dart';
 import '../../models/song.dart';
 import '../../models/sync_item.dart';
 import '../../models/download_task.dart';
@@ -44,13 +46,30 @@ class PlaylistSyncService {
   }) async {
     // 1. 获取在线歌单完整歌曲列表
     final onlineSongs = await _musicService.getPlaylistSongs(playlistId);
+    return compareSongsWithLocalFolders(
+      onlineSongs: onlineSongs,
+      localFolderPaths: localFolderPaths,
+    );
+  }
 
-    // 2. 为每一个选定的本地目录分别建立文件与指纹索引
-    final folderFileMaps = <String, Map<String, StoredFile>>{};
+  /// 对比给定歌曲列表与多个本地文件夹的文件差异
+  ///
+  /// 比较时会先将歌曲按当前命名规则与非法文件名字符过滤规则处理为安全文件名，
+  /// 优先以处理后的文件名作精确/分段比对，再以标准化文本作为兼容兜底。
+  Future<List<SyncItem>> compareSongsWithLocalFolders({
+    required List<Song> onlineSongs,
+    required List<String> localFolderPaths,
+    String? fileNameTemplate,
+  }) async {
+    final template = fileNameTemplate ?? _storage.getFileNameTemplate();
+
+    // 2. 为每一个选定的本地目录分别建立音频文件与处理后文件名索引
+    final folderEntries = <String, List<_LocalAudioEntry>>{};
     final folderFilesList = <String, List<StoredFile>>{};
+    final folderMatchMaps = <String, Map<int, StoredFile>>{};
 
     for (final folderPath in localFolderPaths) {
-      final fileMap = <String, StoredFile>{};
+      final entries = <_LocalAudioEntry>[];
       final files = <StoredFile>[];
       for (final entity in await FileAccess.listFiles(folderPath)) {
         final name = FileAccess.fileName(entity.path);
@@ -58,25 +77,30 @@ class PlaylistSyncService {
           p.extension(name).toLowerCase(),
         )) {
           files.add(entity);
-          fileMap[_normalizeText(p.basenameWithoutExtension(name))] = entity;
+          entries.add(_LocalAudioEntry.fromFile(entity));
         }
       }
 
-      folderFileMaps[folderPath] = fileMap;
+      folderEntries[folderPath] = entries;
       folderFilesList[folderPath] = files;
+      folderMatchMaps[folderPath] = _matchFolderEntries(
+        onlineSongs: onlineSongs,
+        entries: entries,
+        template: template,
+      );
     }
 
     final matchedLocalFilesSet = <String>{};
     final resultItems = <SyncItem>[];
 
-    // 3. 逐首对比在线歌曲在各个本地文件夹中的分布情况
-    for (final song in onlineSongs) {
+    // 3. 逐首汇总在线歌曲在各个本地文件夹中的分布情况
+    for (var i = 0; i < onlineSongs.length; i++) {
+      final song = onlineSongs[i];
       final existingFolders = <String, StoredFile>{};
       final missingFolders = <String>[];
 
       for (final folderPath in localFolderPaths) {
-        final fMap = folderFileMaps[folderPath] ?? {};
-        final matchedFile = _findMatchingLocalFile(song, fMap);
+        final matchedFile = folderMatchMaps[folderPath]?[i];
         if (matchedFile != null) {
           existingFolders[folderPath] = matchedFile;
           matchedLocalFilesSet.add(matchedFile.path);
@@ -155,39 +179,231 @@ class PlaylistSyncService {
     return resultItems;
   }
 
-  /// 在指定文件夹的文件映射中寻找与在线歌曲名称匹配的文件
-  StoredFile? _findMatchingLocalFile(
-    Song song,
-    Map<String, StoredFile> localFileMap,
-  ) {
-    final songNameNorm = _normalizeText(song.name);
-    final artistNorms = song.artists.map(_normalizeText).toList();
+  /// 对单个目录中的所有本地音频文件执行多阶段匹配，优先使用处理后的安全文件名比对
+  Map<int, StoredFile> _matchFolderEntries({
+    required List<Song> onlineSongs,
+    required List<_LocalAudioEntry> entries,
+    required String template,
+  }) {
+    final matchedByIndex = <int, StoredFile>{};
+    final matchedBySongId = <String, StoredFile>{};
+    final claimedPaths = <String>{};
 
-    for (final entry in localFileMap.entries) {
-      final localNorm = entry.key;
+    // 按处理后的文件名（不含扩展名，小写）建立分组索引，避免不同后缀/近似名称覆盖丢失
+    final exactMap = <String, List<_LocalAudioEntry>>{};
+    for (final entry in entries) {
+      exactMap.putIfAbsent(entry.baseNameLower, () => []).add(entry);
+    }
 
-      if (localNorm.contains(songNameNorm) ||
-          songNameNorm.contains(localNorm)) {
-        if (artistNorms.isEmpty) return entry.value;
-        for (final a in artistNorms) {
-          if (localNorm.contains(a)) return entry.value;
-        }
-        if (songNameNorm.length >= 4) return entry.value;
+    _LocalAudioEntry? pickFromCandidates(
+      List<_LocalAudioEntry>? candidates, {
+      bool allowClaimed = false,
+    }) {
+      if (candidates == null || candidates.isEmpty) return null;
+      for (final c in candidates) {
+        if (!claimedPaths.contains(c.file.path)) return c;
+      }
+      return allowClaimed ? candidates.first : null;
+    }
+
+    void recordMatch(int index, Song song, StoredFile file) {
+      matchedByIndex[index] = file;
+      if (song.id.isNotEmpty) {
+        matchedBySongId.putIfAbsent(song.id, () => file);
+      }
+      claimedPaths.add(file.path);
+    }
+
+    // 阶段 1：以处理后的安全文件名（当前模板与默认模板）进行精确比对
+    for (var i = 0; i < onlineSongs.length; i++) {
+      final song = onlineSongs[i];
+      final expectedPrimary =
+          FileNameUtils.buildSafeFileName(song, template).toLowerCase();
+      var match = pickFromCandidates(
+        exactMap[expectedPrimary],
+        allowClaimed: true,
+      );
+
+      if (match == null && template != AppConstants.defaultFileNameTemplate) {
+        final expectedDefault = FileNameUtils.buildSafeFileName(
+          song,
+          AppConstants.defaultFileNameTemplate,
+        ).toLowerCase();
+        match = pickFromCandidates(
+          exactMap[expectedDefault],
+          allowClaimed: true,
+        );
+      }
+
+      if (match != null) {
+        recordMatch(i, song, match.file);
       }
     }
-    return null;
-  }
 
-  /// 字符串标准化：去除特殊字符、括号内容并转小写
-  String _normalizeText(String input) {
-    var s = input.toLowerCase();
-    s = s.replaceAll(RegExp(r'\([^)]*\)'), '');
-    s = s.replaceAll(RegExp(r'\[[^\]]*\]'), '');
-    s = s.replaceAll(RegExp(r'\{[^}]*\}'), '');
-    s = s.replaceAll(RegExp(r'[^\w\u4e00-\u9fa5]'), '');
-    return s.trim();
-  }
+    // 阶段 2：以处理后的安全歌名进行精确比对（兼容仅以歌名命名的本地文件）
+    for (var i = 0; i < onlineSongs.length; i++) {
+      if (matchedByIndex.containsKey(i)) continue;
+      final song = onlineSongs[i];
+      final reused = song.id.isNotEmpty ? matchedBySongId[song.id] : null;
+      if (reused != null) {
+        matchedByIndex[i] = reused;
+        continue;
+      }
 
+      final sanitizedSongName =
+          FileNameUtils.sanitizeFileName(song.name).toLowerCase();
+      if (sanitizedSongName.isEmpty) continue;
+
+      final match = pickFromCandidates(exactMap[sanitizedSongName]);
+      if (match != null) {
+        recordMatch(i, song, match.file);
+      }
+    }
+
+    // 阶段 3：基于处理后的安全歌名与处理后的歌手名进行包含/分段比对（兼容序号前缀、不同分隔符等）
+    for (var i = 0; i < onlineSongs.length; i++) {
+      if (matchedByIndex.containsKey(i)) continue;
+      final song = onlineSongs[i];
+      final reused = song.id.isNotEmpty ? matchedBySongId[song.id] : null;
+      if (reused != null) {
+        matchedByIndex[i] = reused;
+        continue;
+      }
+
+      final sanitizedSongName =
+          FileNameUtils.sanitizeFileName(song.name).toLowerCase();
+      if (sanitizedSongName.isEmpty) continue;
+
+      final sanitizedArtists = song.artists
+          .map((a) => FileNameUtils.sanitizeFileName(a).toLowerCase())
+          .where((a) => a.isNotEmpty)
+          .toList();
+      final hasMeaningful = FileNameUtils.hasMeaningfulChars(sanitizedSongName);
+      final isSingleCharTitle = sanitizedSongName.length == 1;
+
+      _LocalAudioEntry? bestMatch;
+      var bestScore = 0;
+
+      for (final entry in entries) {
+        if (claimedPaths.contains(entry.file.path)) continue;
+
+        final matchesTitle = isSingleCharTitle
+            ? entry.segments.contains(sanitizedSongName)
+            : entry.baseNameLower.contains(sanitizedSongName);
+        if (!matchesTitle) continue;
+
+        final artistMatched = sanitizedArtists.any(
+          (a) => entry.baseNameLower.contains(a),
+        );
+
+        var score = 0;
+        if (artistMatched) {
+          score = 3;
+        } else if (sanitizedArtists.isEmpty && hasMeaningful) {
+          score = 2;
+        } else if (sanitizedSongName.length >= 4 && hasMeaningful) {
+          score = 1;
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestMatch = entry;
+          if (bestScore == 3) break;
+        }
+      }
+
+      if (bestMatch != null) {
+        recordMatch(i, song, bestMatch.file);
+      }
+    }
+
+    // 阶段 4：标准化文本兜底比对（兼容第三方客户端将非法字符转全角/空格/连字符或直接移除的文件名）
+    for (var i = 0; i < onlineSongs.length; i++) {
+      if (matchedByIndex.containsKey(i)) continue;
+      final song = onlineSongs[i];
+      final reused = song.id.isNotEmpty ? matchedBySongId[song.id] : null;
+      if (reused != null) {
+        matchedByIndex[i] = reused;
+        continue;
+      }
+
+      final expectedProcessed = FileNameUtils.buildSafeFileName(song, template);
+      final expectedNorm = FileNameUtils.normalizeText(expectedProcessed);
+      final expectedRawNorm = FileNameUtils.normalizeText(
+        expectedProcessed,
+        stripBrackets: false,
+      );
+
+      final sanitizedSongName = FileNameUtils.sanitizeFileName(song.name);
+      var songNameNorm = FileNameUtils.normalizeText(sanitizedSongName);
+      final usedRawForSongName = songNameNorm.isEmpty;
+      if (usedRawForSongName) {
+        songNameNorm = FileNameUtils.normalizeText(
+          sanitizedSongName,
+          stripBrackets: false,
+        );
+      }
+
+      final artistNorms = song.artists
+          .map(
+            (a) => FileNameUtils.normalizeText(
+              FileNameUtils.sanitizeFileName(a),
+            ),
+          )
+          .where((a) => a.isNotEmpty)
+          .toList();
+
+      _LocalAudioEntry? bestMatch;
+      var bestScore = 0;
+
+      for (final entry in entries) {
+        if (claimedPaths.contains(entry.file.path)) continue;
+        final localNorm = usedRawForSongName
+            ? entry.normalizedRawText
+            : entry.normalizedText;
+        if (localNorm.isEmpty) continue;
+
+        // 4a. 完整处理后文件名的标准化精确一致
+        if ((expectedNorm.isNotEmpty && entry.normalizedText == expectedNorm) ||
+            (expectedRawNorm.isNotEmpty &&
+                entry.normalizedRawText == expectedRawNorm)) {
+          bestMatch = entry;
+          bestScore = 4;
+          break;
+        }
+
+        // 4b. 处理后歌名与歌手的标准化包含匹配（避免空串与单字符误匹配）
+        if (songNameNorm.isEmpty) continue;
+
+        final containsTitle = songNameNorm.length == 1
+            ? localNorm == songNameNorm
+            : (localNorm.contains(songNameNorm) ||
+                (localNorm.length >= 2 && songNameNorm.contains(localNorm)));
+        if (!containsTitle) continue;
+
+        final artistMatched = artistNorms.any((a) => localNorm.contains(a));
+        var score = 0;
+        if (artistMatched) {
+          score = 3;
+        } else if (artistNorms.isEmpty) {
+          score = 2;
+        } else if (songNameNorm.length >= 4) {
+          score = 1;
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestMatch = entry;
+        }
+      }
+
+      if (bestMatch != null) {
+        recordMatch(i, song, bestMatch.file);
+      }
+    }
+
+    return matchedByIndex;
+  }
   /// 执行同步操作（依据设置的最大并发数进行多任务并行处理，解决 1.1.0 串行排队问题）
   Future<void> executeSync({
     required List<SyncItem> items,
@@ -379,5 +595,44 @@ class PlaylistSyncService {
       item.executionStatus = 'completed';
       item.executionMessage = '已从本地删除音频及歌词';
     }
+  }
+}
+
+/// 本地音频文件比对索引条目
+class _LocalAudioEntry {
+  final StoredFile file;
+  final String baseNameLower;
+  final String normalizedText;
+  final String normalizedRawText;
+  final List<String> segments;
+
+  _LocalAudioEntry({
+    required this.file,
+    required this.baseNameLower,
+    required this.normalizedText,
+    required this.normalizedRawText,
+    required this.segments,
+  });
+
+  factory _LocalAudioEntry.fromFile(StoredFile file) {
+    final name = FileAccess.fileName(file.path);
+    final baseName = p.basenameWithoutExtension(name);
+    final sanitizedBase =
+        FileNameUtils.sanitizeFileName(baseName).toLowerCase();
+    final segments = sanitizedBase
+        .split(RegExp(r'\s+-\s+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    return _LocalAudioEntry(
+      file: file,
+      baseNameLower: sanitizedBase,
+      normalizedText: FileNameUtils.normalizeText(baseName),
+      normalizedRawText: FileNameUtils.normalizeText(
+        baseName,
+        stripBrackets: false,
+      ),
+      segments: segments,
+    );
   }
 }

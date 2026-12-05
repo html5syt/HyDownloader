@@ -6,6 +6,7 @@ import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../storage/file_access.dart';
+import '../storage/file_name_utils.dart';
 import '../audio/audio_duration_service.dart';
 import '../../config/app_constants.dart';
 import '../../models/song.dart';
@@ -764,27 +765,6 @@ class DownloadService {
 
   /// 生成合法安全的文件名
   String _buildSafeFileName(Song song, String template) {
-    var result = template
-        .replaceAll(
-          AppConstants.placeholderSinger,
-          song.artistStringForFileName,
-        )
-        .replaceAll(AppConstants.placeholderSongName, song.name)
-        .replaceAll(
-          AppConstants.placeholderAlbum,
-          song.albumName.isEmpty ? '单曲' : song.albumName,
-        )
-        .replaceAll(
-          AppConstants.placeholderIndex,
-          song.trackNumber.toString().padLeft(2, '0'),
-        )
-        .replaceAll(AppConstants.placeholderSongId, song.id);
-
-    // 过滤 Windows/Linux/macOS 文件名非法字符: \ / : * ? " < > |
-    result = result.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
-    if (result.isEmpty) {
-      result = 'song_${song.id}';
-    }
-    return result;
+    return FileNameUtils.buildSafeFileName(song, template);
   }
 }

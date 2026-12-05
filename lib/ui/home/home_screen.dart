@@ -5,7 +5,9 @@ import '../../providers/home_provider.dart';
 import '../../providers/download_provider.dart';
 import '../widgets/audio_preview_bar.dart';
 import '../widgets/settings_dialog.dart';
+import '../widgets/user_playlist_search_dialog.dart';
 import '../widgets/app_network_image.dart';
+import '../detail/playlist_detail_screen.dart';
 import '../login/login_dialog.dart';
 import '../download/download_screen.dart';
 import '../sync/sync_screen.dart';
@@ -31,6 +33,18 @@ class _HomeScreenState extends State<HomeScreen> {
     SearchTab(),
     SyncScreen(),
   ];
+
+  Future<void> _openUserPlaylistSearch(BuildContext context) async {
+    final selected = await UserPlaylistSearchDialog.show(context);
+    if (selected != null && context.mounted) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PlaylistDetailScreen(playlist: selected),
+        ),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -58,17 +72,30 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             const SizedBox(width: 8),
-            Text(
-              'HyDownloader',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.bold,
-                fontSize: isNarrow ? 16 : 17,
-                letterSpacing: 0.5,
+            Flexible(
+              child: Text(
+                'HyDownloader',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.bold,
+                  fontSize: isNarrow ? 16 : 17,
+                  letterSpacing: 0.5,
+                ),
               ),
             ),
           ],
         ),
         actions: [
+          // 搜索当前用户歌单按钮
+          IconButton(
+            tooltip: '搜索歌单',
+            visualDensity: isNarrow ? VisualDensity.compact : null,
+            icon: const Icon(Icons.search_rounded),
+            onPressed: () => _openUserPlaylistSearch(context),
+          ),
+          SizedBox(width: isNarrow ? 0 : 2),
+
           // 下载中心按钮（带活动任务数角标）
           Badge(
             isLabelVisible: download.activeCount > 0,
@@ -85,7 +112,7 @@ class _HomeScreenState extends State<HomeScreen> {
               },
             ),
           ),
-          const SizedBox(width: 2),
+          SizedBox(width: isNarrow ? 0 : 2),
 
           // 全局设置按钮
           IconButton(
@@ -94,7 +121,7 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: const Icon(Icons.settings_outlined),
             onPressed: () => SettingsDialog.show(context),
           ),
-          const SizedBox(width: 2),
+          SizedBox(width: isNarrow ? 0 : 2),
 
           // 用户身份状态与登录入口（移动小屏自适应隐藏冗余昵称文本，仅展示头像）
           if (auth.isLoggedIn && auth.currentUser != null)
